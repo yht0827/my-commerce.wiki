@@ -1,85 +1,150 @@
-집계 리포팅 Batch 처리 개요
 
-‎`my-commerce`에서는 일(日) 단위로 주문/결제 데이터를 집계하여 운영 지표와 리포트를 생성한다. 실시간 API로는 대량 데이터를 안정적으로 처리하기 어렵기 때문에, Spring Batch 기반의 배치 잡을 분리하여 집계·리포팅을 수행한다.
+## 개요
 
-집계 배치의 주요 목적은 다음과 같다.
+Redis Sorted Set에 누적된 실시간 랭킹 데이터를 주기적으로 DB(`product_ranking`)에 스냅샷으로 저장합니다.
+배치는 Spring Batch Chunk 기반으로 구현되어 대량 데이터를 안정적으로 처리하며,
+Redis 장애 시 DB 데이터로 랭킹을 재구성하는 복구 잡도 포함합니다.
 
-- 특정 기간(예: 어제 00:00~23:59)의 주문/결제 데이터를 안정적으로 스캔
+---
 
-- 매출, 취소, 환불, 고객 수, 인기 상품 Top-N 등 다양한 집계 지표 계산
+## 배치 잡 구성
 
-- 계산 결과를 집계 테이블에 저장하고, 대시보드/리포트에서 조회 가능하도록 제공
+| Job | 실행 시각 | 대상 |
+|-----|-----------|------|
+| `dailyRankingJob` | 매일 01:00 | 전일 일간 랭킹 스냅샷 |
+| `weeklyRankingJob` | 매일 02:00 | 최근 7일 주간 랭킹 스냅샷 |
+| `monthlyRankingJob` | 매일 03:00 | 최근 30일 월간 랭킹 스냅샷 |
+| `dailyRankingRecoveryJob` | 필요 시 수동 | Redis 유실 시 DB 기반 복구 |
 
-배치 처리 방식 선택: Chunk vs Tasklet
+---
 
-Spring Batch에서는 집계 리포팅 요구사항을 충족하기 위해 Chunk 기반 Step과 Tasklet 기반 Step을 적절히 혼합해서 사용한다.
+## Chunk 기반 처리 구조
 
-- 대량 데이터(주문/결제 로그)를 반복적으로 읽고 쓰는 구간은 Chunk 기반 처리
+```
+Reader  → Redis Sorted Set에서 ZREVRANGEWITHSCORES 상위 N개 읽기
+Writer  → product_ranking 테이블 선삭제(DELETE) 후 배치 INSERT
+```
 
-- 집계 결과를 리포트 테이블로 마이그레이션하거나, 상태 플래그를 업데이트하는 단순 작업은 Tasklet 기반 처리
+- Chunk size: **100**
+- 각 Chunk는 독립 트랜잭션 → 중간 실패 시 이미 처리된 Chunk는 보존
+- `faultTolerant()` 설정으로 일시적 오류에 유연하게 대응
+- `dryRun=true` 파라미터로 실제 반영 없이 예행 검증 가능
 
-이렇게 역할을 분리하면 각 Step의 책임이 명확해지고, 재사용성과 운영 편의성이 높아진다.
+---
 
-Chunk 기반 Step: 대량 데이터 집계
+## 배치 잡 상세
 
-주문/결제 데이터는 레코드 수가 많고, 기간이 길어질수록 처리량이 기하급수적으로 증가한다. 이 구간은 Spring Batch의 Chunk-Oriented Processing을 사용해 처리한다.
+### dailyRankingJob
 
-Chunk 기반 Step에서는 다음과 같은 구조를 사용한다.
+```
+Reader : ranking:daily:{date} 키에서 상위 topN개 조회
+Writer : product_ranking WHERE rank_type='DAILY' AND rank_date={date} 선삭제 → INSERT
+```
 
-- Reader: 기간 조건(예: 어제 하루)을 기준으로 주문/결제 데이터를 페이지 단위로 조회
+**JobParameters**
 
-- Processor: 각 레코드에 대해 필요한 비즈니스 로직 적용 (취소/환불 반영, 상태 필터링 등)
+| 파라미터 | 필수 | 기본값 | 설명 |
+|----------|------|--------|------|
+| `date` | Y | - | 대상 날짜 (yyyyMMdd) |
+| `topN` | N | 100 | 저장할 상위 N개 |
+| `dryRun` | N | false | 예행 여부 |
 
-- Writer: 집계용 중간 테이블(예: ‎`daily_order_stat`)에 upsert 또는 insert
+---
 
-Chunk 사이즈는 DB 부하와 처리 시간을 고려해 적절히 설정한다. 너무 작으면 커밋이 과도하게 많아지고, 너무 크면 한 번의 트랜잭션이 너무 무거워져 롤백 시 비용이 커진다. 일반적으로는 운영 환경에서 모니터링을 통해 Chunk 사이즈를 튜닝한다.
+### weeklyRankingJob / monthlyRankingJob
 
-Chunk 기반 Step을 사용하면 아래와 같은 이점이 있다.
+```
+Reader : ranking:weekly / ranking:monthly 키에서 상위 topN개 조회
+Writer : product_ranking 선삭제 → INSERT
+```
 
-- 대량 데이터도 메모리에 모두 올리지 않고 스트리밍 방식으로 처리 가능
+**JobParameters**
 
-- Step 재시작 시 이미 커밋된 Chunk는 건너뛰어, 장애 복구가 용이
+| 파라미터 | 필수 | 기본값 | 설명 |
+|----------|------|--------|------|
+| `rankDate` | Y | - | 스냅샷 기준일 (yyyyMMdd) |
+| `topN` | N | 100 | 저장할 상위 N개 |
+| `dryRun` | N | false | 예행 여부 |
 
-- Reader/Processor/Writer를 분리해 테스트와 확장이 쉬움
+---
 
-Tasklet 기반 Step: 후처리 및 리포트 반영
+### dailyRankingRecoveryJob (복구)
 
-Chunk 기반 Step에서 일(日) 단위 집계 데이터가 생성되면, 그 다음에는 Tasklet 기반 Step으로 리포트 반영 및 후처리를 수행한다.
+Redis 데이터 유실 시 `product_aggregate`와 주문 이력로부터 랭킹을 재구성합니다.
 
-Tasklet Step에서는 다음과 같은 작업을 수행한다.
+**복구 프로세스**
 
-- 집계 중간 테이블(‎`daily_order_stat`)을 기반으로 리포트 테이블(‎`daily_report`) 업데이트
+```
+1. DB에서 가중치 점수 재계산 (product_aggregate + order_items 조인)
+2. Redis daily key 재구성 (ZADD)
+3. product_ranking 스냅샷 재구성 (DELETE → INSERT)
+```
 
-- 기존 리포트 데이터의 상태 플래그 업데이트 (예: 최신 집계 기준으로 마크)
+**복구 쿼리**
 
-- 필요시 외부 시스템으로 집계 결과를 전송하거나, 알림 트리거 발행
+```sql
+SELECT pa.product_id,
+       (pa.like_count * 0.2) + (pa.view_count * 0.1) +
+       (COALESCE(ord.order_count, 0) * 0.6) AS weighted_score
+FROM product_aggregate pa
+LEFT JOIN (
+    SELECT oi.product_id, COUNT(*) AS order_count
+    FROM order_items oi
+    JOIN orders o ON o.order_number = oi.order_id
+    WHERE o.status = 'CONFIRMED'
+      AND o.created_at >= :startAt   -- KST 기준일을 UTC로 변환
+      AND o.created_at < :endAt
+    GROUP BY oi.product_id
+) ord ON ord.product_id = pa.product_id
+ORDER BY weighted_score DESC
+LIMIT :topN
+```
 
-Tasklet은 한 번에 “작은 단위의 명령형 작업”을 수행하는 데 적합하므로, 복잡한 반복 처리보다는 “집계 결과를 한 번에 옮기고 정리하는” 후처리에 사용한다.
+---
 
-Tasklet 기반 Step을 별도로 두면 다음과 같은 장점이 있다.
+## 운영 가이드
 
-- 리포트 스키마 변경, 마이그레이션, 인덱스 리빌드 등 운영성 작업을 독립적으로 제어 가능
+### 배치 수동 실행
 
-- Chunk Step과 분리되어 있어, 집계 로직과 리포트 후처리 로직을 서로 영향을 최소화한 채로 수정 가능
+```bash
+# 일간 랭킹 스냅샷
+java -jar commerce-batch.jar --job.name=dailyRankingJob \
+  date=20260301 topN=100
 
-배치 잡 구성 및 운영
+# 주간 랭킹 스냅샷
+java -jar commerce-batch.jar --job.name=weeklyRankingJob \
+  rankDate=20260301 topN=100
 
-집계 리포팅 Batch Job은 대략 다음과 같은 Step 순서로 구성된다.
+# 월간 랭킹 스냅샷
+java -jar commerce-batch.jar --job.name=monthlyRankingJob \
+  rankDate=20260301 topN=100
+```
 
-1. Chunk Step: 기간별 주문/결제 데이터 집계 → 집계 테이블 저장
+### Redis 복구 실행
 
-2. Tasklet Step: 집계 테이블을 리포트 테이블로 반영 및 후처리
+```bash
+# 1단계: 예행 검증 (실제 반영 없음)
+java -jar commerce-batch.jar --job.name=dailyRankingRecoveryJob \
+  date=20260301 topN=100 dryRun=true
 
-3. (옵션) Tasklet Step: 집계 결과 스냅샷 백업 또는 알림/이벤트 발행
+# 2단계: 실제 복구
+java -jar commerce-batch.jar --job.name=dailyRankingRecoveryJob \
+  date=20260301 topN=100 dryRun=false
+```
 
-각 Step에는 동일한 ‎`집계 기준일(targetDate)` JobParameter를 전달하여, 배치가 언제 실행되더라도 특정 기준일에 대해 일관된 집계를 보장한다.
+### 스냅샷 확인 쿼리
 
-운영 관점에서는 다음을 고려한다.
+```sql
+-- 일간 스냅샷 상위 10개
+SELECT rank_position, product_id, score
+FROM product_ranking
+WHERE rank_type = 'DAILY' AND rank_date = '2026-03-01'
+ORDER BY rank_position
+LIMIT 10;
 
-- 배치 실행 시간: 트래픽이 낮은 새벽 시간대에 스케줄링
-
-- 재시작 전략: Chunk Step은 재시작 가능하도록 설정하고, Tasklet Step은 멱등성(idempotency)을 가지도록 구현
-
-- 모니터링: Job/Step 실행 시간, 처리 건수, 실패 건수 등을 메트릭으로 수집하여 대시보드에서 확인
-
-이 구조를 통해, 집계 리포팅 로직을 API 트래픽과 분리하면서도, 장애 복구와 확장성을 고려한 안정적인 배치 처리 기반을 마련한다.
+-- 배치 적재 현황
+SELECT rank_type, rank_date, COUNT(*) AS count
+FROM product_ranking
+GROUP BY rank_type, rank_date
+ORDER BY rank_date DESC;
+```
