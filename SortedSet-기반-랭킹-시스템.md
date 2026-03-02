@@ -5,31 +5,26 @@
 Redis ZSet을 1차 저장소로, `product_ranking` DB 스냅샷을 Fallback 및 Warmup 소스로 사용한다.
 
 ## 2. 전체 흐름
+```mermaid
+flowchart TD
+    A([사용자 액션 VIEW / LIKE / ORDER]) --> B[점수 계산 가중치 × 시간 감쇠]
+    B --> C[("Redis ZSet ranking:daily:yyyyMMdd")]
 
+    C -->|매일 새벽 배치| D[Spring Batch]
+    D --> E[("ranking:weekly ZUNIONSTORE 7일")]
+    D --> F[("ranking:monthly ZUNIONSTORE 30일")]
+    D --> G[("DB product_ranking 스냅샷")]
+
+    G -->|앱 기동 시| H[RankingWarmupRunner ApplicationRunner]
+    H -->|Redis 키 없을 때| C
+
+    I([GET /api/v1/rankings]) --> J{Redis 조회}
+    C --> J
+    J -->|성공| K[REALTIME 반환]
+    J -->|빈 키 / 장애| L[SNAPSHOT Fallback]
+    G --> L
 ```
-[사용자 액션]            [실시간 업데이트]           [조회 요청]
-조회 / 좋아요 / 주문
-        │
-        ▼
-  점수 계산 (가중치 × 시간 감쇠)
-        │
-        ▼
-  Redis ZSet ZINCRBY
-  ranking:daily:{yyyyMMdd}
-        │
-        ├── Spring Batch (매일 새벽) ──────────────────────────────────┐
-        │   ZUNIONSTORE(7일) → ranking:weekly                          │
-        │   ZUNIONSTORE(30일) → ranking:monthly                        │
-        │   Redis ZSet → DB product_ranking 스냅샷 저장                │
-        │                                                              │
-        ▼                                                              ▼
-  GET /api/v1/rankings?period=DAILY               [콜드스타트 대응]
-        │                                         앱 기동 시 ApplicationRunner
-        ├── Redis 조회 성공 → REALTIME 반환        RankingWarmupRunner
-        │                                              │
-        └── Redis 빈 키 / 장애 → SNAPSHOT Fallback    └── product_ranking DB → Redis ZSet 적재
-                                                            (키가 이미 있으면 skip)
-```
+
 ## 3. 점수 계산
 
 ### 3.1 이벤트 가중치
