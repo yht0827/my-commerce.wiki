@@ -1,137 +1,228 @@
-## 개요
+## 1. 개요
 
-- 실시간 상품 랭킹을 Redis Sorted Set으로 구현한 하이브리드 랭킹 시스템입니다.
-- 이벤트 발생 시 Redis에 즉시 반영하고, Spring Batch로 주기적으로 DB에 스냅샷을 저장합니다.
-- Redis 장애 시에는 DB 스냅샷으로 자동 fallback되어 서비스 중단 없이 랭킹 조회가 가능합니다.
+조회(VIEW), 좋아요(LIKE), 주문(ORDER) 이벤트에 가중치와 시간 감쇠를 적용해 상품 랭킹을 실시간으로 유지한다.
 
-## 시스템 흐름
+Redis ZSet을 1차 저장소로, `product_ranking` DB 스냅샷을 Fallback 및 Warmup 소스로 사용한다.
+
+## 2. 전체 흐름
 
 ```
-좋아요 / 조회 / 주문
+[사용자 액션]            [실시간 업데이트]           [조회 요청]
+조회 / 좋아요 / 주문
         │
         ▼
-RankingRealtimeUpdateService
-  └─ ZINCRBY ranking:daily:{date} {score} {productId}
+  점수 계산 (가중치 × 시간 감쇠)
         │
-        ├──── Redis Sorted Set (실시간 조회)
-        │       ranking:daily:{yyyyMMdd}
-        │       ranking:weekly
-        │       ranking:monthly
+        ▼
+  Redis ZSet ZINCRBY
+  ranking:daily:{yyyyMMdd}
         │
-        └──── Spring Batch (매일 새벽)
-                └─ product_ranking (DB 스냅샷)
-                        │
-                        └──── Redis 장애 시 Fallback
+        ├── Spring Batch (매일 새벽) ──────────────────────────────────┐
+        │   ZUNIONSTORE(7일) → ranking:weekly                          │
+        │   ZUNIONSTORE(30일) → ranking:monthly                        │
+        │   Redis ZSet → DB product_ranking 스냅샷 저장                │
+        │                                                              │
+        ▼                                                              ▼
+  GET /api/v1/rankings?period=DAILY               [콜드스타트 대응]
+        │                                         앱 기동 시 ApplicationRunner
+        ├── Redis 조회 성공 → REALTIME 반환        RankingWarmupRunner
+        │                                              │
+        └── Redis 빈 키 / 장애 → SNAPSHOT Fallback    └── product_ranking DB → Redis ZSet 적재
+                                                            (키가 이미 있으면 skip)
 ```
+## 3. 점수 계산
 
-## 점수 계산
+### 3.1 이벤트 가중치
 
-### 이벤트별 가중치
-
-| 이벤트 | 가중치 | 설명 |
+| 이벤트 | 가중치 | 근거 |
 |--------|--------|------|
-| `VIEW` | 0.1 | 상품 조회 |
-| `LIKE` | 0.2 | 좋아요 등록/취소 |
-| `ORDER` | 0.6 | 주문 확정(CONFIRMED) |
+| VIEW   | 0.1    | 낮은 구매 의도 |
+| LIKE   | 0.2    | 중간 관심도 |
+| ORDER  | 0.6    | 직접적인 구매 전환 |
 
-### 시간 감쇠
-
-최신 이벤트가 순위에 더 크게 반영되도록 지수 감쇠를 적용합니다.
+### 3.2 시간 감쇠 공식
 
 ```
-점수 = baseScore × e^(-0.1 × 경과시간(시간))
+score = weight × e^(-0.1 × 경과시간(h))
 ```
 
-| 경과 시간 | 잔여 점수 |
-|-----------|-----------|
-| 0시간 | 100% |
-| 24시간 | 약 9% |
-| 7일 | ≈ 0% |
+- 경과 시간 0h: 감쇠 없음 (×1.0)
+- 경과 시간 10h: 약 37% 감쇠 (×0.368)
+- 경과 시간 24h: 약 91% 감쇠 (×0.091)
 
-## Redis 키 설계
-
-### 키 구조
-
-```
-ranking:daily:{yyyyMMdd}   # 일간 (날짜별 독립 키)
-ranking:weekly             # 주간 (배치가 주기적으로 갱신)
-ranking:monthly            # 월간 (배치가 주기적으로 갱신)
-```
-
-### TTL 정책
-
-| 키 | TTL | 비고 |
-|----|-----|------|
-| `daily` | 3,024,000초 (약 35일) | 과거 일자 조회를 위해 장기 보관 |
-| `weekly` | 172,800초 (2일) | 배치 실행 주기보다 여유 있게 설정 |
-| `monthly` | 172,800초 (2일) | 동일 |
-
-## 실시간 업데이트 흐름
-
-### 이벤트 → Redis 반영
-
-```
-상품 조회  →  incrementView(productId, now)   →  ZINCRBY +0.1
-좋아요     →  incrementLike(productId, now)   →  ZINCRBY +0.2
-좋아요취소 →  decrementLike(productId, now)   →  ZINCRBY -0.2
-주문확정   →  incrementOrder(productId, now)  →  ZINCRBY +0.6
-```
-
-## 조회 흐름 (Redis → DB Fallback)
+최신 이벤트일수록 높은 점수를 유지하고, 시간이 지날수록 자연스럽게 점수가 줄어든다.
 
 ```java
-private RankingPageData getDaily(LocalDate date, Pageable pageable) {
-    try {
-        Page<RankingItem> page = redisRankingRepository.fetchDaily(date, pageable);
-        if (page != null && !page.isEmpty()) {
-            return new RankingPageData(page, RankingSource.REALTIME);
-        }
-    } catch (Exception e) {
-        log.warn("Daily ranking Redis 조회 실패 - date={}", date, e);
-    }
-
-    // Redis 장애 또는 데이터 없음 → DB 스냅샷으로 fallback
-    Page<RankingItem> snapshot = rankingSnapshotRepository.fetchDaily(date, pageable);
-    return new RankingPageData(snapshot, RankingSource.SNAPSHOT);
+// RankingScoreCalculator.java
+public double applyTimeDecay(double baseScore, LocalDateTime eventTime) {
+    long hoursAgo = ChronoUnit.HOURS.between(eventTime, LocalDateTime.now());
+    double decayFactor = Math.exp(-0.1 * hoursAgo);
+    return baseScore * decayFactor;
 }
 ```
 
-응답의 `source` 필드로 `REALTIME` / `SNAPSHOT` 구분 가능합니다.
+## 4. Redis 키 설계
 
-## API
+| 키 패턴 | 예시 | TTL | 설명 |
+|---------|------|-----|------|
+| `ranking:daily:{yyyyMMdd}` | `ranking:daily:20260303` | 35일 (3,024,000초) | 일간 ZSet. 월간 집계용으로 여유 TTL |
+| `ranking:weekly` | `ranking:weekly` | 2일 (172,800초) | 주간 Rolling ZSet. 매일 배치 갱신 |
+| `ranking:monthly` | `ranking:monthly` | 2일 (172,800초) | 월간 Rolling ZSet. 매일 배치 갱신 |
+
+> 주간/월간은 Daily ZSet을 `ZUNIONSTORE`로 합산해 매일 덮어쓰는 Rolling 방식으로 유지한다.
+
+## 5. 실시간 업데이트 흐름
 
 ```
-GET /api/v1/rankings
+사용자 액션 발생
+  │
+  ▼
+RankingScoreCalculator.calculateScore(eventType)
+  │  → VIEW: 0.1 / LIKE: 0.2 / ORDER: 0.6
+  ▼
+RankingScoreCalculator.applyTimeDecay(score, eventTime)
+  │  → score × e^(-0.1 × hoursAgo)
+  ▼
+RedisRankingRepository.add(productId, score, date)
+  │  → ZINCRBY ranking:daily:{today} score productId
+  ▼
+Redis ZSet 업데이트 완료
 ```
 
-| 파라미터 | 타입 | 기본값 | 설명 |
-|----------|------|--------|------|
-| `type` | String | `DAILY` | `DAILY` / `WEEKLY` / `MONTHLY` |
-| `date` | yyyyMMdd | 오늘 | 조회 기준 날짜 |
-| `page` | Integer | `0` | 페이지 번호 |
-| `size` | Integer | `10` | 페이지 크기 |
+## 6. 조회 흐름 (Redis → DB Fallback)
+
+```
+GET /api/v1/rankings?period=DAILY&date=20260303
+  │
+  ▼
+RankingQueryService.getRanking()
+  │
+  ├── Redis ZREVRANGEBYSCORE ranking:daily:{date} 조회
+  │     ├── 성공 & 비어있지 않음 → RankingSource.REALTIME 반환
+  │     └── 실패 or 빈 키 → warn 로그 후 Fallback
+  │
+  └── [Fallback] RankingSnapshotRepository.fetchDaily(date)
+        → product_ranking DB 조회
+        → RankingSource.SNAPSHOT 반환
+```
+
+응답의 `source` 필드로 REALTIME / SNAPSHOT 여부를 확인할 수 있다.
+
+
+## 7. 콜드스타트 대응
+
+### 7.1 문제
+
+앱 재기동 또는 Redis 장애 복구 후 Redis ZSet 키가 비어있으면, 모든 조회 요청이 DB Fallback으로 처리된다.
+Fallback은 정확하지만 DB 부하가 증가하고 실시간성이 없다.
+
+### 7.2 해결: RankingWarmupRunner
+
+`ApplicationRunner` 구현체로, **앱 기동 시** 자동으로 product_ranking 스냅샷에서 Redis ZSet을 복원한다.
+
+```
+앱 기동
+  │
+  ▼
+RankingWarmupRunner.run()
+  │
+  ├── warmupDaily(today)
+  │     ├── Redis 키 존재 & size > 0 → skip (이미 있음)
+  │     ├── DB fetchDaily(today) → empty → skip (스냅샷 없음)
+  │     └── DB 스냅샷 → ZINCRBY ranking:daily:{today} + TTL 설정
+  │
+  ├── warmupWeekly(today)
+  │     └── 동일 패턴 (ranking:weekly)
+  │
+  └── warmupMonthly(today)
+        └── 동일 패턴 (ranking:monthly)
+```
+
+### 7.3 동작 규칙
+
+| 조건 | 동작 |
+|------|------|
+| Redis 키 이미 있음 (size > 0) | skip — 중복 적재 방지 |
+| DB 스냅샷 없음 | skip + warn 로그 — 정상 (배치 미실행 상태) |
+| Redis 장애 | try-catch로 무시 — 앱 기동 차단 없음 |
+| 스냅샷 있음 | ZSet 적재 + TTL 설정 → 이후 요청은 REALTIME 처리 |
+
+### 7.4 로그 예시
+
+```
+[RankingWarmup] Daily ranking warmed up (key=ranking:daily:20260303, count=100).
+[RankingWarmup] Weekly ranking already populated (key=ranking:weekly, size=100), skipping.
+[RankingWarmup] Monthly ranking snapshot is empty, skipping.
+```
+## 8. API
+
+### 랭킹 조회
+
+```
+GET /api/v1/rankings?period={period}&date={date}&page={page}&size={size}
+X-USER-ID: {userId}
+```
+
+| 파라미터 | 필수 | 설명 |
+|----------|------|------|
+| `period` | 필수 | `DAILY` / `WEEKLY` / `MONTHLY` |
+| `date` | 선택 | `yyyyMMdd` 형식. 기본값: 오늘 |
+| `page` | 선택 | 0-based. 기본값: 0 |
+| `size` | 선택 | 기본값: 10 |
+
+응답 예시:
+
+```json
+{
+  "data": {
+    "items": [
+      { "rank": 1, "productId": 101, "score": 12.5 },
+      { "rank": 2, "productId": 205, "score": 9.3 }
+    ],
+    "source": "REALTIME",
+    "totalElements": 100,
+    "totalPages": 10,
+    "page": 0,
+    "size": 10
+  },
+  "success": true
+}
+```
+
+`source`: `REALTIME` (Redis) 또는 `SNAPSHOT` (DB Fallback)
+
+## 9. Redis 모니터링 명령어
 
 ```bash
-# 오늘 일간 랭킹
-curl "http://localhost:8080/api/v1/rankings?type=DAILY&page=0&size=10"
+# 오늘 일간 랭킹 상위 10개 조회
+ZREVRANGEBYSCORE ranking:daily:20260303 +inf -inf WITHSCORES LIMIT 0 10
 
-# 특정 날짜 일간 랭킹
-curl "http://localhost:8080/api/v1/rankings?type=DAILY&date=20260301&page=0&size=10"
+# 주간 랭킹 상위 10개 조회
+ZREVRANGE ranking:weekly 0 9 WITHSCORES
 
-# 주간 / 월간
-curl "http://localhost:8080/api/v1/rankings?type=WEEKLY"
-curl "http://localhost:8080/api/v1/rankings?type=MONTHLY"
-```
+# 월간 랭킹 상위 10개 조회
+ZREVRANGE ranking:monthly 0 9 WITHSCORES
 
-## Redis 모니터링
+# 특정 상품의 오늘 순위 확인
+ZREVRANK ranking:daily:20260303 {productId}
 
-```bash
-# 일간 랭킹 상위 10개 (점수 포함)
-ZREVRANGEBYSCORE ranking:daily:20260301 +inf -inf WITHSCORES LIMIT 0 10
+# 특정 상품의 오늘 점수 확인
+ZSCORE ranking:daily:20260303 {productId}
 
-# 특정 상품 순위 조회
-ZREVRANK ranking:daily:20260301 {productId}
+# 일간 ZSet 크기 확인 (Warmup 상태 확인용)
+ZCARD ranking:daily:20260303
 
 # TTL 확인
-TTL ranking:daily:20260301
+TTL ranking:daily:20260303
+TTL ranking:weekly
+TTL ranking:monthly
 ```
+
+## 10. 장애 대응
+
+| 상황 | 대응 |
+|------|------|
+| Redis 장애 | DB Fallback 자동 전환 (`source: SNAPSHOT`) |
+| Redis 복구 후 콜드스타트 | 앱 재기동 시 RankingWarmupRunner 자동 복원 |
+| 배치 실패 | 재시도 로직 + 알림 / `dailyRankingRecoveryJob`으로 재집계 |
+| 스냅샷 없음 | Redis도 DB도 없으면 빈 페이지 반환 |
