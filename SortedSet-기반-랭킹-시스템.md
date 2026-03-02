@@ -1,10 +1,8 @@
 ## 개요
 
-실시간 상품 랭킹을 Redis Sorted Set으로 구현한 하이브리드 랭킹 시스템입니다.
-이벤트 발생 시 Redis에 즉시 반영하고, Spring Batch로 주기적으로 DB에 스냅샷을 저장합니다.
-Redis 장애 시에는 DB 스냅샷으로 자동 fallback되어 서비스 중단 없이 랭킹 조회가 가능합니다.
-
----
+- 실시간 상품 랭킹을 Redis Sorted Set으로 구현한 하이브리드 랭킹 시스템입니다.
+- 이벤트 발생 시 Redis에 즉시 반영하고, Spring Batch로 주기적으로 DB에 스냅샷을 저장합니다.
+- Redis 장애 시에는 DB 스냅샷으로 자동 fallback되어 서비스 중단 없이 랭킹 조회가 가능합니다.
 
 ## 시스템 흐름
 
@@ -50,8 +48,6 @@ RankingRealtimeUpdateService
 | 24시간 | 약 9% |
 | 7일 | ≈ 0% |
 
----
-
 ## Redis 키 설계
 
 ### 키 구조
@@ -70,8 +66,6 @@ ranking:monthly            # 월간 (배치가 주기적으로 갱신)
 | `weekly` | 172,800초 (2일) | 배치 실행 주기보다 여유 있게 설정 |
 | `monthly` | 172,800초 (2일) | 동일 |
 
----
-
 ## 실시간 업데이트 흐름
 
 ### 이벤트 → Redis 반영
@@ -82,8 +76,6 @@ ranking:monthly            # 월간 (배치가 주기적으로 갱신)
 좋아요취소 →  decrementLike(productId, now)   →  ZINCRBY -0.2
 주문확정   →  incrementOrder(productId, now)  →  ZINCRBY +0.6
 ```
-
-
 
 ## 조회 흐름 (Redis → DB Fallback)
 
@@ -105,8 +97,6 @@ private RankingPageData getDaily(LocalDate date, Pageable pageable) {
 ```
 
 응답의 `source` 필드로 `REALTIME` / `SNAPSHOT` 구분 가능합니다.
-
----
 
 ## API
 
@@ -132,8 +122,6 @@ curl "http://localhost:8080/api/v1/rankings?type=DAILY&date=20260301&page=0&size
 curl "http://localhost:8080/api/v1/rankings?type=WEEKLY"
 curl "http://localhost:8080/api/v1/rankings?type=MONTHLY"
 ```
-
----
 
 ## Redis 모니터링
 
